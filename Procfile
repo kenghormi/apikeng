@@ -1,1 +1,1 @@
-web: python web_panel_v4.py
+web: igbot-3.py
