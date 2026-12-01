@@ -1,1 +1,1 @@
-web: igbot-3.py
+web: igbot.py
