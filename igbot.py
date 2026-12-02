@@ -65,6 +65,8 @@ SHARED SETTINGS + STICKER REPLIES
   !stickerto @user      -> then send a sticker: I save it and answer @user with it (like !replyto, but a sticker)
   !stickerto @user <n>  -> use a saved sticker        !savesticker <n> -> save the next sticker you send
   !stickers | !delsticker <n> | !sendsticker <n>
+  !autounsend <secs>|off [all] -> the bot unsends its OWN confirmations of !replyto / !reactto / !stickerto (and
+                                  friends) after <secs> seconds (default 5). "all" = every command reply.
 
 FOLLOW BACK
   !followall            -> the bot follows back ALL of its followers (paced, in the background)
@@ -459,6 +461,8 @@ DEFAULT_STATE = {
     "follow_full_at": 0,        # when followers were last compared with the real "following" list
     "autofollow": True,         # automatically follow back followers
     "stickers": {},             # name -> saved sticker (shared by all bots)
+    "unsend_secs": 5,           # unsend the bot's replies to "quiet" commands after this many seconds (0 = off)
+    "unsend_scope": "stealth",  # "stealth" = only replyto/reactto/stickerto & co | "all" = every command reply
     "gc_scope": "all",          # "all" = same settings in every GC | "gc" = each GC has its own
     "_merged_all": False,       # per-GC settings were folded into the global set
     "login_method": "session",  # "session" | "password" - what was used last time
@@ -486,7 +490,7 @@ def load_state() -> dict:
 # follow-back queue, warnings, ignored chats, GC name locks) stays in each bot's own bot_state.json.
 SHARED_KEYS = ("welcome_enabled", "welcome_text", "max_warns", "mod", "spam_msgs", "spam_secs", "link_whitelist",
                "autoreplies", "sudo", "banned", "user_replies", "user_reply_cooldown", "user_reacts",
-               "user_react_cooldown", "stickers", "gc_scope", "_merged_all")
+               "user_react_cooldown", "stickers", "gc_scope", "_merged_all", "unsend_secs", "unsend_scope")
 SHARE_SETTINGS = os.getenv("SHARE_SETTINGS", "1").strip().lower() not in ("0", "false", "off", "no")
 SHARED_FILE = Path(os.getenv("BOT_SHARED") or (Path.cwd() / "bots" / "shared_settings.json"))
 _shared_seen = {"sig": None, "snap": {}}
@@ -1089,17 +1093,78 @@ def say(thread_id: str, text: str, reply_to=None) -> None:
                 extra["reply_to_message"] = reply_to
         except (TypeError, ValueError):
             pass
+    sent = None
     try:
         try:
-            paced(cl.direct_send, text, thread_ids=[int(thread_id)], rate_limit_retry=True, **extra)
+            sent = paced(cl.direct_send, text, thread_ids=[int(thread_id)], rate_limit_retry=True, **extra)
         except Exception as e:
             if not extra or is_rate_limited(e):
                 raise
             log.warning("quoted reply failed (%s) - sending as a normal message", e)
-            paced(cl.direct_send, text, thread_ids=[int(thread_id)], rate_limit_retry=True)
+            sent = paced(cl.direct_send, text, thread_ids=[int(thread_id)], rate_limit_retry=True)
         log.info("➡️  [%s] %s", thread_id[-6:], text.replace("\n", " ⏎ ")[:110])
+        schedule_unsend(thread_id, sent)
     except Exception as e:
         log.error("send failed: %s", e)
+
+
+# ========================= AUTO-UNSEND OF COMMAND REPLIES =========================
+# Instagram lets an account unsend only ITS OWN messages, so this removes the bot's confirmations (e.g. "OK - I'll
+# react to @user ..."). The command message the owner typed belongs to the owner's account and can't be removed here.
+UNSEND_CTX = {"delay": 0.0}              # > 0 while a command is being handled: replies get unsent after this long
+STEALTH_CMDS = {"replyto", "stopreply", "userreplies", "replycooldown", "reactto", "autoreact", "stopreact",
+                "userreacts", "reactions", "reactcooldown", "stickerto", "savesticker", "stickers", "delsticker"}
+
+
+def unsend_delay_for(cmd: str) -> float:
+    secs = float(state.get("unsend_secs") or 0)
+    if secs <= 0 or cmd == "autounsend":      # the setting's own reply always stays, so you can read it
+        return 0.0
+    if state.get("unsend_scope", "stealth") == "all" or cmd in STEALTH_CMDS:
+        return secs
+    return 0.0
+
+
+def _do_unsend(tid: str, mid: str) -> None:
+    fn = getattr(cl, "direct_message_unsend", None) or getattr(cl, "direct_message_delete", None)
+    if fn is None:
+        return
+    try:
+        paced(fn, int(tid), int(mid))
+        log.info("🫥 unsent my reply in [%s]", tid[-6:])
+    except Exception as e:
+        if is_rate_limited(e):
+            throttle.hit(e, "unsend")
+        else:
+            log.warning("could not unsend my reply: %s", e)
+
+
+def schedule_unsend(thread_id: str, sent) -> None:
+    delay = UNSEND_CTX["delay"]
+    mid = getattr(sent, "id", None)
+    if not delay or not mid:
+        return
+    t = threading.Timer(delay, _do_unsend, (str(thread_id), str(mid)))
+    t.daemon = True
+    t.start()
+
+
+def run_command(thread, text: str, is_owner: bool) -> None:
+    """handle_command, but with the bot's replies marked for auto-unsend when the command is a quiet one."""
+    parts = text[len(PREFIX):].strip().split(maxsplit=1)
+    UNSEND_CTX["delay"] = unsend_delay_for(parts[0].lower() if parts else "")
+    try:
+        handle_command(thread, text, is_owner=is_owner)
+    finally:
+        UNSEND_CTX["delay"] = 0.0
+
+
+def run_sticker_capture(thread, m, sender: str) -> bool:
+    UNSEND_CTX["delay"] = unsend_delay_for("stickerto") if sticker_armed.get(str(thread.id)) else 0.0
+    try:
+        return sticker_capture(thread, m, sender)
+    finally:
+        UNSEND_CTX["delay"] = 0.0
 
 
 def say_long(thread_id: str, text: str) -> None:
@@ -1999,6 +2064,7 @@ def build_help(tid: str = "") -> str:
 {p}stickerto @user <name> – use a saved sticker
 {p}savesticker <name> – save the next sticker you send
 {p}stickers | {p}delsticker <name> | {p}sendsticker <name>
+{p}autounsend <secs>|off [all] – 👑 I unsend my confirmations of the quiet commands above ({p}autounsend 5 all = every reply)
 {p}stopreply @user|all – stop replying
 {p}userreplies – list for this GC
 {p}replycooldown <secs> – min gap per user (5-3600, now {state['user_reply_cooldown']}s)
@@ -2183,7 +2249,7 @@ def watch_dm(thread, owner_pk: str) -> int:
             continue
         log.info("⚡ owner DM command: %s", mask_secret(text)[:80])
         try:
-            handle_command(thread, text, is_owner=True)
+            run_command(thread, text, True)
         except Exception as e:
             log.error("DM command failed: %s", e)
     return fresh
@@ -2191,7 +2257,7 @@ def watch_dm(thread, owner_pk: str) -> int:
 
 # ================================ COMMANDS ===================================
 # Commands that only the real owner may use (sudo users can use everything else)
-OWNER_ONLY = {"scope", "addsudo", "delsudo", "sudolist", "onlyme", "unadminall", "removealladmins", "leave", "ignore",
+OWNER_ONLY = {"autounsend", "scope", "addsudo", "delsudo", "sudolist", "onlyme", "unadminall", "removealladmins", "leave", "ignore",
               "addbot", "bots", "stopbot", "unignore"}
 
 
@@ -2450,6 +2516,27 @@ def handle_command(thread, text: str, is_owner: bool = True) -> None:
             return say(tid, f"Usage: {PREFIX}sendsticker <saved name>   ({PREFIX}stickers lists them)")
         if not send_sticker(tid, st):
             say(tid, "❌ Instagram didn't accept that sticker. Check the bot's log for the reason.")
+
+    elif cmd == "autounsend":
+        words = arg.lower().split()
+        if words:
+            if words[0] in ("off", "0"):
+                state["unsend_secs"] = 0
+            elif words[0].isdigit() and 1 <= int(words[0]) <= 300:
+                state["unsend_secs"] = int(words[0])
+            else:
+                return say(tid, f"Usage: {PREFIX}autounsend <1-300 seconds>|off [all]")
+            if "all" in words[1:]:
+                state["unsend_scope"] = "all"
+            elif "stealth" in words[1:]:
+                state["unsend_scope"] = "stealth"
+            save_state()
+        secs = int(state.get("unsend_secs") or 0)
+        what = ("every command reply" if state.get("unsend_scope") == "all"
+                else f"replies to {PREFIX}replyto / {PREFIX}reactto / {PREFIX}stickerto & co")
+        say(tid, (f"🫥 I unsend {what} after {secs}s." if secs else "🫥 Auto-unsend is OFF.")
+                 + f"\nSet it with {PREFIX}autounsend <seconds>|off [all]. (I can only unsend MY messages - "
+                   f"unsend your own command yourself.)")
 
     elif cmd == "scope":
         a = arg.strip().lower()
@@ -3137,9 +3224,9 @@ def process_thread(thread, first_run: bool, owner_pk: str, my_pk: str) -> int:
                 who = "owner" if sender == owner_pk else f"sudo @{sname}"
                 log.info("⚡ %s command: %s", who, mask_secret(text)[:80])
                 CURRENT_SENDER["pk"] = sender
-                handle_command(thread, text, is_owner=(sender == owner_pk))
+                run_command(thread, text, (sender == owner_pk))
                 continue
-            if (sender == owner_pk or is_sudo(sender)) and sticker_capture(thread, m, sender):
+            if (sender == owner_pk or is_sudo(sender)) and run_sticker_capture(thread, m, sender):
                 continue
             maybe_user_react(thread, m, sender, sname)      # best-effort, never consumes the message
             if maybe_user_reply(thread, m, sender, sname):
