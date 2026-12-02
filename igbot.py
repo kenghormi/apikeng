@@ -29,6 +29,7 @@ STAYING UNDER INSTAGRAM'S RATE LIMITS (all optional, all environment variables)
   IDLE_MAX_MULT         quiet chats are polled up to this many times slower (default 3, 1 = off)
   API_DELAY_MIN / MAX   random pause before every API call (default 0.3-0.9s)
   SEND_CAP_PER_MIN      most messages/actions per minute (default 20)
+  SPEED                 fast (default: replies in ~2-4s) | safe (the old slower, gentler pace)
   FOLLOW_BACK_INTERVAL  seconds between follower checks for auto follow-back (default 120)
   FOLLOW_DAILY_CAP      most follow-backs per rolling 24h (default 150 - bulk-following gets accounts blocked)
   FOLLOW_GAP_MIN / MAX  seconds between two follows (default 20-45)
@@ -56,6 +57,14 @@ ADD MORE BOTS FROM CHAT (no terminal pasting at all)
   The new bot gets the same owner. Its session is saved in bots/<name>/, so it comes back by
   itself the next time you start the script. UNSEND the message after sending it: a sessionid
   is a password and everybody in a GC can read it.
+
+SHARED SETTINGS + STICKER REPLIES
+  All bots share ONE settings file (bots/shared_settings.json): a new bot starts with the same settings as the
+  others, and a setting changed through one bot reaches all of them. Settings are the same in EVERY GC
+  (!scope gc brings back per-GC settings). SHARE_SETTINGS=0 turns the shared file off.
+  !stickerto @user      -> then send a sticker: I save it and answer @user with it (like !replyto, but a sticker)
+  !stickerto @user <n>  -> use a saved sticker        !savesticker <n> -> save the next sticker you send
+  !stickers | !delsticker <n> | !sendsticker <n>
 
 FOLLOW BACK
   !followall            -> the bot follows back ALL of its followers (paced, in the background)
@@ -181,24 +190,30 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+# SPEED=fast (default) answers quickly: inbox checked every 2-3s, short pauses before API calls, quiet chats
+# only slow down x2. SPEED=safe restores the old, slower numbers. Any single value below can still be
+# overridden with its own variable (POLL_MIN, POLL_MAX, API_DELAY_MIN/MAX, SEND_GAP_MIN/MAX, IDLE_MAX_MULT).
+# The rate-limit governor stays on in both modes: if Instagram pushes back, polling slows down by itself.
+SPEED = os.getenv("SPEED", "fast").strip().lower()
+_F = SPEED != "safe"
 # Polling faster than every 2s is the #1 reason bots get rate-limited, so that is the floor.
-POLL_MIN = max(2.0, _env_float("POLL_MIN", 3.0))
-POLL_MAX = max(POLL_MIN + 1.0, _env_float("POLL_MAX", 5.0))
+POLL_MIN = max(2.0, _env_float("POLL_MIN", 2.0 if _F else 3.0))
+POLL_MAX = max(POLL_MIN + 0.5 if _F else POLL_MIN + 1.0, _env_float("POLL_MAX", 3.0 if _F else 5.0))
 # When nobody has written for a while the bot polls less often (up to x IDLE_MAX_MULT) and returns to
 # full speed the moment something happens. IDLE_MAX_MULT=1 turns this off.
 IDLE_AFTER = 20                                    # quiet polls before it starts slowing down
 IDLE_RAMP = 40                                     # further quiet polls for each extra x1 of slow-down
-IDLE_MAX_MULT = max(1.0, _env_float("IDLE_MAX_MULT", 3.0))
-API_DELAY_MAX = max(0.0, _env_float("API_DELAY_MAX", 0.9))     # random pause before every API call
-API_DELAY_MIN = min(max(0.0, _env_float("API_DELAY_MIN", 0.3)), API_DELAY_MAX)   # (MAX=0 switches it off)
+IDLE_MAX_MULT = max(1.0, _env_float("IDLE_MAX_MULT", 2.0 if _F else 3.0))
+API_DELAY_MAX = max(0.0, _env_float("API_DELAY_MAX", 0.3 if _F else 0.9))     # random pause before every API call
+API_DELAY_MIN = min(max(0.0, _env_float("API_DELAY_MIN", 0.05 if _F else 0.3)), API_DELAY_MAX)   # (MAX=0 switches it off)
 IG_PROXY = os.getenv("IG_PROXY", "").strip()       # optional: http://user:pass@host:port
 # How many inbox threads to index ONCE at startup (fetched 20 per request, with short pauses).
 try:
     THREADS_TO_SCAN = max(1, min(200, int(os.getenv("THREADS_TO_SCAN", "60"))))
 except ValueError:
     THREADS_TO_SCAN = 60
-SEND_GAP_MIN = float(os.getenv("SEND_GAP_MIN", "1.2"))      # pause between bot messages/actions
-SEND_GAP_MAX = float(os.getenv("SEND_GAP_MAX", "2.2"))
+SEND_GAP_MIN = float(os.getenv("SEND_GAP_MIN", "0.7" if _F else "1.2"))      # pause between bot messages/actions
+SEND_GAP_MAX = float(os.getenv("SEND_GAP_MAX", "1.3" if _F else "2.2"))
 SEND_CAP_PER_MIN = int(os.getenv("SEND_CAP_PER_MIN", "20"))  # hard cap on bot messages/actions per minute
 RL_BASE_COOLDOWN = float(os.getenv("RL_BASE_COOLDOWN", "60"))   # first pause after a rate-limit hit (s)
 RL_MAX_COOLDOWN = float(os.getenv("RL_MAX_COOLDOWN", "1800"))    # longest pause (s); doubles per strike
@@ -443,6 +458,9 @@ DEFAULT_STATE = {
     "follow_log": [],           # timestamps of recent follows (rolling 24h cap)
     "follow_full_at": 0,        # when followers were last compared with the real "following" list
     "autofollow": True,         # automatically follow back followers
+    "stickers": {},             # name -> saved sticker (shared by all bots)
+    "gc_scope": "all",          # "all" = same settings in every GC | "gc" = each GC has its own
+    "_merged_all": False,       # per-GC settings were folded into the global set
     "login_method": "session",  # "session" | "password" - what was used last time
     "login_username": "",       # username used for password login (the password is NEVER saved)
     "session_user": "",         # whose account the saved session.json belongs to
@@ -462,20 +480,205 @@ def load_state() -> dict:
     return st
 
 
+# ======================= SETTINGS SHARED BY ALL BOTS =========================
+# These keys live in ONE file that every bot account reads and writes, so a new bot starts with the same
+# settings as the others and a change made through one bot reaches all of them. Per-account data (login,
+# follow-back queue, warnings, ignored chats, GC name locks) stays in each bot's own bot_state.json.
+SHARED_KEYS = ("welcome_enabled", "welcome_text", "max_warns", "mod", "spam_msgs", "spam_secs", "link_whitelist",
+               "autoreplies", "sudo", "banned", "user_replies", "user_reply_cooldown", "user_reacts",
+               "user_react_cooldown", "stickers", "gc_scope", "_merged_all")
+SHARE_SETTINGS = os.getenv("SHARE_SETTINGS", "1").strip().lower() not in ("0", "false", "off", "no")
+SHARED_FILE = Path(os.getenv("BOT_SHARED") or (Path.cwd() / "bots" / "shared_settings.json"))
+_shared_seen = {"sig": None, "snap": {}}
+_SHARED_MUTEX = threading.RLock()
+
+
+def sk(tid) -> str:
+    """Settings scope: one global set ("*") for every GC, or the GC's own id when !scope gc is used."""
+    return "*" if state.get("gc_scope", "all") == "all" else str(tid)
+
+
+def merge_gc_scope() -> None:
+    """Fold the old per-GC settings into one global set. If GCs disagreed about an on/off setting, it is ON."""
+    if state.get("_merged_all"):
+        return
+    mod = state.setdefault("mod", {})
+    glob = mod.setdefault("*", {})
+    for t, feats in list(mod.items()):
+        if t == "*":
+            continue
+        for f, v in feats.items():
+            glob[f] = bool(glob[f] or v) if f in glob else v
+    we = state.setdefault("welcome_enabled", {})
+    vals = [v for t, v in we.items() if t != "*"]
+    if vals and "*" not in we:
+        we["*"] = any(vals)
+    for key in ("user_replies", "user_reacts"):
+        d = state.setdefault(key, {})
+        glob2 = d.setdefault("*", {})
+        for t, rules in list(d.items()):
+            if t != "*":
+                for pk, r in rules.items():
+                    glob2.setdefault(pk, r)
+    state["_merged_all"] = True
+
+
+@__import__("contextlib").contextmanager
+def _shared_lock(timeout: float = 5.0):
+    """Cross-process lock (a lock file). Stale locks are removed; if it can't be taken we continue anyway."""
+    lock = SHARED_FILE.with_name(SHARED_FILE.name + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd, t0 = None, time.time()
+    while True:
+        try:
+            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > 10:
+                    lock.unlink()
+                    continue
+            except OSError:
+                pass
+            if time.time() - t0 > timeout:
+                break
+            time.sleep(0.05)
+        except OSError:
+            break
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+            try:
+                lock.unlink()
+            except OSError:
+                pass
+
+
+def _shared_sig():
+    try:
+        st = SHARED_FILE.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _shared_read():
+    try:
+        return json.loads(SHARED_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _shared_write(data: dict) -> None:
+    SHARED_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SHARED_FILE.with_name(f"{SHARED_FILE.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, SHARED_FILE)
+
+
+def _shared_snapshot() -> None:
+    _shared_seen["snap"] = {k: copy.deepcopy(state.get(k)) for k in SHARED_KEYS}
+    _shared_seen["sig"] = _shared_sig()
+
+
+def init_shared() -> None:
+    """At start-up: take over the shared settings; if this is the first bot ever, its own settings become them."""
+    if not SHARE_SETTINGS:
+        return
+    with _SHARED_MUTEX:
+        try:
+            with _shared_lock():
+                data = _shared_read()
+                if data is None:
+                    merge_gc_scope()
+                    _shared_write({k: copy.deepcopy(state.get(k)) for k in SHARED_KEYS})
+                else:
+                    for k in SHARED_KEYS:
+                        if k in data:
+                            state[k] = data[k]
+            _shared_snapshot()
+        except Exception as e:
+            logging.getLogger().warning("shared settings unavailable: %s", e)
+
+
+def sync_shared() -> None:
+    """Called every poll: pick up settings that another bot changed."""
+    if not SHARE_SETTINGS:
+        return
+    with _SHARED_MUTEX:
+        sig = _shared_sig()
+        if sig is None or sig == _shared_seen["sig"]:
+            return
+        data = _shared_read()
+        if data is None:
+            return
+        for k in SHARED_KEYS:
+            if k in data and state.get(k) != data[k]:
+                state[k] = data[k]
+        _shared_snapshot()
+
+
+def _merge3(base: dict, mine: dict, theirs: dict) -> dict:
+    """Apply what I changed (base -> mine) on top of the newest version (theirs), item by item."""
+    out = copy.deepcopy(theirs)
+    for key, val in mine.items():
+        if key in base and base[key] == val:
+            continue                                   # not touched by me
+        if isinstance(val, dict) and isinstance(base.get(key), dict) and isinstance(theirs.get(key), dict):
+            out[key] = _merge3(base[key], val, theirs[key])
+        else:
+            out[key] = copy.deepcopy(val)
+    for key in base:
+        if key not in mine:
+            out.pop(key, None)                         # removed by me
+    return out
+
+
+def save_shared() -> None:
+    """Write what THIS bot changed into the shared file (merged key by key, so two bots don't overwrite each other)."""
+    if not SHARE_SETTINGS:
+        return
+    with _SHARED_MUTEX:
+        try:
+            with _shared_lock():
+                cur = _shared_read() or {}
+                for k in SHARED_KEYS:
+                    mine, base = state.get(k), _shared_seen["snap"].get(k)
+                    if mine != base:                                      # changed here -> publish just my change
+                        theirs = cur.get(k)
+                        if isinstance(mine, dict) and isinstance(base, dict) and isinstance(theirs, dict):
+                            merged = _merge3(base, mine, theirs)
+                            cur[k] = merged
+                            mine.clear()
+                            mine.update(copy.deepcopy(merged))
+                        else:
+                            cur[k] = copy.deepcopy(mine)
+                    elif k in cur and mine != cur[k]:                     # changed elsewhere -> adopt it
+                        state[k] = cur[k]
+                _shared_write(cur)
+            _shared_snapshot()
+        except Exception as e:
+            logging.getLogger().warning("could not save shared settings: %s", e)
+
+
 def save_state() -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    save_shared()
 
 
 state = load_state()
+init_shared()
 FEATURE_DEFAULTS = {"antispam": False, "antilink": True, "autoreply": True}
 
 
 def feature_on(tid: str, feature: str) -> bool:
-    return state["mod"].get(tid, {}).get(feature, FEATURE_DEFAULTS[feature])
+    return state["mod"].get(sk(tid), {}).get(feature, FEATURE_DEFAULTS[feature])
 
 
 def set_feature(tid: str, feature: str, value: bool) -> None:
-    state["mod"].setdefault(tid, {})[feature] = value
+    state["mod"].setdefault(sk(tid), {})[feature] = value
     save_state()
 
 
@@ -1549,7 +1752,7 @@ def maybe_user_react(thread, m, sender: str, sname: str) -> bool:
     Best-effort: skipped (never queued) when the bot is cooling down or close to its send cap,
     so reactions can't crowd out real replies."""
     tid = str(thread.id)
-    rule = state["user_reacts"].get(tid, {}).get(sender)
+    rule = state["user_reacts"].get(sk(tid), {}).get(sender)
     if not rule or m.item_type == "action_log":
         return False
     if not hasattr(cl, "direct_send_reaction"):
@@ -1588,7 +1791,7 @@ def maybe_user_reply(thread, m, sender: str, sname: str) -> bool:
     """If the owner set a reply for this user in this GC, answer their message with it.
     A cool-down (default 20s, `!replycooldown`) keeps it from flooding the chat."""
     tid = str(thread.id)
-    rule = state["user_replies"].get(tid, {}).get(sender)
+    rule = state["user_replies"].get(sk(tid), {}).get(sender)
     if not rule or m.item_type == "action_log":
         return False
     now = time.time()
@@ -1596,7 +1799,103 @@ def maybe_user_reply(thread, m, sender: str, sname: str) -> bool:
         return False
     user_reply_last[(tid, sender)] = now
     log.info("🎯 replying to @%s", sname)
+    if rule.get("sticker"):
+        if not send_sticker(tid, rule["sticker"]) and rule.get("text"):
+            say(tid, rule["text"].replace("{user}", f"@{sname}"), reply_to=m)
+        return True
     say(tid, rule["text"].replace("{user}", f"@{sname}"), reply_to=m)
+    return True
+
+
+# ================================ STICKER REPLIES ============================
+STICKER_ARM_SECS = 120
+sticker_armed: dict = {}                  # tid -> {"by", "until", "mode": "user"|"save", "pk", "uname", "name"}
+CURRENT_SENDER = {"pk": ""}               # who sent the command that is being handled
+
+
+def extract_sticker(m):
+    """Describe a received sticker/GIF so it can be sent again - or None if it is not a kind we can re-send."""
+    am = getattr(m, "animated_media", None)
+    if isinstance(am, dict) and am.get("id"):
+        url = ""
+        imgs = am.get("images") if isinstance(am.get("images"), dict) else {}
+        for key in ("fixed_height", "original", "fixed_width"):
+            u = (imgs.get(key) or {}).get("url") if isinstance(imgs.get(key), dict) else ""
+            if u:
+                url = u
+                break
+        flag = am.get("is_sticker")
+        return {"kind": "giphy", "id": str(am["id"]), "is_sticker": True if flag is None else bool(flag), "url": url}
+    try:
+        dump = m.model_dump() if hasattr(m, "model_dump") else m.dict()
+        hit = re.search(r"cutout_photo_(\d+)", json.dumps(dump, default=str))
+    except Exception:
+        hit = None
+    if hit:
+        return {"kind": "cutout", "pk": hit.group(1)}
+    return None
+
+
+def _send_giphy(tid: str, gid: str, is_sticker: bool) -> None:
+    token = cl.generate_mutation_token() if hasattr(cl, "generate_mutation_token") else str(random.getrandbits(62))
+    data = {"action": "send_item", "id": gid, "is_sticker": "true" if is_sticker else "false",
+            "thread_ids": json.dumps([int(tid)]), "client_context": token, "mutation_token": token,
+            "offline_threading_id": token, "device_id": getattr(cl, "android_device_id", ""),
+            "_uuid": getattr(cl, "uuid", "")}
+    if hasattr(cl, "with_default_data"):
+        data = cl.with_default_data(data)
+    cl.private_request("direct_v2/threads/broadcast/animated_media/", data=data, with_signature=False)
+
+
+def send_sticker(tid: str, st: dict) -> bool:
+    """Send a saved sticker to a chat. Returns False if it could not be sent."""
+    try:
+        if st.get("kind") == "cutout" and hasattr(cl, "direct_send_cutout_sticker"):
+            paced(cl.direct_send_cutout_sticker, str(st["pk"]), thread_ids=[int(tid)])
+        else:
+            paced(_send_giphy, tid, st["id"], bool(st.get("is_sticker", True)))
+        log.info("🎟 sticker sent to [%s]", tid[-6:])
+        return True
+    except Exception as e:
+        if is_rate_limited(e):
+            throttle.hit(e, "sticker")
+            return False
+        log.warning("sticker send failed: %s", e)
+        if st.get("url"):                     # fall back: share the picture as a link
+            say(tid, st["url"])
+            return True
+        return False
+
+
+def sticker_capture(thread, m, sender: str) -> bool:
+    """If a command is waiting for a sticker from this person, take the sticker they just sent."""
+    tid = str(thread.id)
+    arm = sticker_armed.get(tid)
+    if not arm or arm["by"] != sender:
+        return False
+    if time.time() > arm["until"]:
+        sticker_armed.pop(tid, None)
+        return False
+    if (m.text or "").strip() or m.item_type in ("text", "action_log", "like"):
+        return False
+    st = extract_sticker(m)
+    if not st:
+        log.warning("sticker capture: unsupported message type %r", m.item_type)
+        say(tid, f"❌ I got a '{m.item_type}' message, but I can't re-send that kind of sticker. "
+                 f"Try one from the sticker / GIF picker.")
+        return True
+    sticker_armed.pop(tid, None)
+    if arm["mode"] == "save":
+        state["stickers"][arm["name"]] = st
+        save_state()
+        say(tid, f"💾 Saved sticker '{arm['name']}'. Use {PREFIX}stickerto @user {arm['name']} "
+                 f"or {PREFIX}sendsticker {arm['name']}")
+    else:
+        state["user_replies"].setdefault(sk(tid), {})[arm["pk"]] = {"name": arm["uname"], "text": "", "sticker": st}
+        save_state()
+        log.warning("🎟 sticker reply set for @%s", arm["uname"])
+        say(tid, f"🎟 Got it! I'll answer @{arm['uname']} with that sticker "
+                 f"(at most once every {state['user_reply_cooldown']}s).")
     return True
 
 
@@ -1686,6 +1985,7 @@ def build_help(tid: str = "") -> str:
 {p}addbot login <username> <password> [name] [prefix] – 👑 same, with username + password (no 2FA)
 {p}bots – 👑 list running bots
 {p}stopbot <name> – 👑 stop one bot
+{p}scope all|gc – 👑 same settings in ALL GCs (default) or per GC (all bots share one settings file)
 
 💬 AUTO-REPLY
 {p}autoreply on|off
@@ -1695,6 +1995,10 @@ def build_help(tid: str = "") -> str:
 
 🎯 REPLY TO ONE USER
 {p}replyto @user | text – keep replying to them ({{user}} = their @name)
+{p}stickerto @user – then send a sticker: I answer them with it (like {p}replyto)
+{p}stickerto @user <name> – use a saved sticker
+{p}savesticker <name> – save the next sticker you send
+{p}stickers | {p}delsticker <name> | {p}sendsticker <name>
 {p}stopreply @user|all – stop replying
 {p}userreplies – list for this GC
 {p}replycooldown <secs> – min gap per user (5-3600, now {state['user_reply_cooldown']}s)
@@ -1887,7 +2191,7 @@ def watch_dm(thread, owner_pk: str) -> int:
 
 # ================================ COMMANDS ===================================
 # Commands that only the real owner may use (sudo users can use everything else)
-OWNER_ONLY = {"addsudo", "delsudo", "sudolist", "onlyme", "unadminall", "removealladmins", "leave", "ignore",
+OWNER_ONLY = {"scope", "addsudo", "delsudo", "sudolist", "onlyme", "unadminall", "removealladmins", "leave", "ignore",
               "addbot", "bots", "stopbot", "unignore"}
 
 
@@ -1916,8 +2220,8 @@ def handle_command(thread, text: str, is_owner: bool = True) -> None:
 
     elif cmd == "status":
         say(tid, (
-            f"⚙️ SETTINGS (this GC)\n"
-            f"Welcome: {'on' if state['welcome_enabled'].get(tid, True) else 'off'}\n"
+            f"⚙️ SETTINGS ({'all GCs' if state.get('gc_scope', 'all') == 'all' else 'this GC'})\n"
+            f"Welcome: {'on' if state['welcome_enabled'].get(sk(tid), True) else 'off'}\n"
             f"Anti-spam: {'on' if feature_on(tid, 'antispam') else 'off'} "
             f"({state['spam_msgs']} msgs/{state['spam_secs']}s)\n"
             f"Anti-link: {'on' if feature_on(tid, 'antilink') else 'off'} "
@@ -2090,17 +2394,79 @@ def handle_command(thread, text: str, is_owner: bool = True) -> None:
             return say(tid, user_not_found())
         if blocked_target(tid, is_owner, pk, name, "target"):
             return
-        state["user_replies"].setdefault(tid, {})[pk] = {"name": name, "text": text_}
+        state["user_replies"].setdefault(sk(tid), {})[pk] = {"name": name, "text": text_}
         save_state()
         log.warning("🎯 targeted reply set for @%s in '%s'", name, group_name(thread))
         say(tid, f"🎯 OK - I'll reply to @{name} in this GC (at most once every "
                  f"{state['user_reply_cooldown']}s) with:\n{text_}")
 
+    elif cmd == "stickerto":
+        words = arg.split()
+        if not words:
+            return say(tid, f"Usage: {PREFIX}stickerto @user   (then send the sticker)   or   "
+                            f"{PREFIX}stickerto @user <saved name>")
+        pk, name = resolve_user(words[0])
+        if not pk:
+            return say(tid, user_not_found())
+        if blocked_target(tid, is_owner, pk, name, "target"):
+            return
+        if len(words) > 1:
+            nm = words[1].lower()
+            st = state["stickers"].get(nm)
+            if not st:
+                return say(tid, f"❌ No saved sticker '{nm}'. {PREFIX}stickers lists them.")
+            state["user_replies"].setdefault(sk(tid), {})[pk] = {"name": name, "text": "", "sticker": dict(st)}
+            save_state()
+            return say(tid, f"🎟 OK - I'll answer @{name} with sticker '{nm}' "
+                            f"(at most once every {state['user_reply_cooldown']}s).")
+        sticker_armed[tid] = {"by": CURRENT_SENDER["pk"], "until": time.time() + STICKER_ARM_SECS,
+                              "mode": "user", "pk": pk, "uname": name, "name": ""}
+        say(tid, f"🎟 Now send the sticker you want me to use for @{name} "
+                 f"(I'm waiting {STICKER_ARM_SECS // 60} minutes).")
+
+    elif cmd == "savesticker":
+        nm = arg.strip().lower()
+        if not re.fullmatch(r"[a-z0-9_-]{1,20}", nm):
+            return say(tid, f"Usage: {PREFIX}savesticker <name>   (letters/numbers, max 20) - then send the sticker")
+        sticker_armed[tid] = {"by": CURRENT_SENDER["pk"], "until": time.time() + STICKER_ARM_SECS,
+                              "mode": "save", "pk": "", "uname": "", "name": nm}
+        say(tid, f"💾 Send the sticker to save as '{nm}' (I'm waiting {STICKER_ARM_SECS // 60} minutes).")
+
+    elif cmd == "stickers":
+        lib = state["stickers"]
+        say_long(tid, "🎟 Saved stickers:\n" + "\n".join(f"{n} ({s.get('kind', '?')})" for n, s in lib.items())
+                 if lib else f"No saved stickers yet. Use {PREFIX}savesticker <name> and send one.")
+
+    elif cmd == "delsticker":
+        if state["stickers"].pop(arg.strip().lower(), None) is not None:
+            save_state()
+            say(tid, "🗑️ Sticker removed.")
+        else:
+            say(tid, f"❌ No such sticker. {PREFIX}stickers lists them.")
+
+    elif cmd == "sendsticker":
+        st = state["stickers"].get(arg.strip().lower())
+        if not st:
+            return say(tid, f"Usage: {PREFIX}sendsticker <saved name>   ({PREFIX}stickers lists them)")
+        if not send_sticker(tid, st):
+            say(tid, "❌ Instagram didn't accept that sticker. Check the bot's log for the reason.")
+
+    elif cmd == "scope":
+        a = arg.strip().lower()
+        if a in ("all", "gc"):
+            state["gc_scope"] = a
+            if a == "all":
+                state["_merged_all"] = False
+                merge_gc_scope()
+            save_state()
+        say(tid, "⚙️ Settings are now the " + ("SAME in ALL GCs ✅" if state.get("gc_scope", "all") == "all"
+                                               else "own per GC") + f".   Use {PREFIX}scope all|gc to change.")
+
     elif cmd == "stopreply":
-        rules = state["user_replies"].get(tid, {})
+        rules = state["user_replies"].get(sk(tid), {})
         if arg.lower() == "all":
             n = len(rules)
-            state["user_replies"][tid] = {}
+            state["user_replies"][sk(tid)] = {}
             save_state()
             return say(tid, f"🛑 Stopped all targeted replies in this GC ({n}).")
         pk, name = resolve_user(arg.split()[0]) if arg else (None, None)
@@ -2111,9 +2477,9 @@ def handle_command(thread, text: str, is_owner: bool = True) -> None:
             say(tid, f"❌ No targeted reply for that user. Usage: {PREFIX}stopreply @username|all")
 
     elif cmd == "userreplies":
-        rules = state["user_replies"].get(tid, {})
+        rules = state["user_replies"].get(sk(tid), {})
         say_long(tid, "🎯 Targeted replies in this GC:\n" + "\n".join(
-            f"@{r['name']} → {r['text'][:80]}" for r in rules.values())
+            f"@{r['name']} → {'🎟 sticker' if r.get('sticker') else r['text'][:80]}" for r in rules.values())
             if rules else "No targeted replies set in this GC.")
 
     elif cmd == "replycooldown":
@@ -2142,17 +2508,17 @@ def handle_command(thread, text: str, is_owner: bool = True) -> None:
             return                                   # (the owner may be reacted to; the bot itself may not)
         if pk == MY_PK:
             return say(tid, "😅 I won't target myself.")
-        state["user_reacts"].setdefault(tid, {})[pk] = {"name": name, "emojis": emojis}
+        state["user_reacts"].setdefault(sk(tid), {})[pk] = {"name": name, "emojis": emojis}
         save_state()
         log.warning("😀 auto-react set for @%s in '%s': %s", name, group_name(thread), " ".join(emojis))
         say(tid, f"😀 OK - I'll react to @{name}'s messages in this GC with {' '.join(emojis)} "
                  f"(at most once every {state['user_react_cooldown']}s).")
 
     elif cmd == "stopreact":
-        rules = state["user_reacts"].get(tid, {})
+        rules = state["user_reacts"].get(sk(tid), {})
         if arg.lower() == "all":
             n = len(rules)
-            state["user_reacts"][tid] = {}
+            state["user_reacts"][sk(tid)] = {}
             save_state()
             return say(tid, f"🛑 Stopped all auto-reactions in this GC ({n}).")
         pk, name = resolve_user(arg.split()[0]) if arg else (None, None)
@@ -2163,7 +2529,7 @@ def handle_command(thread, text: str, is_owner: bool = True) -> None:
             say(tid, f"❌ No auto-reaction for that user. Usage: {PREFIX}stopreact @username|all")
 
     elif cmd == "reacts":
-        rules = state["user_reacts"].get(tid, {})
+        rules = state["user_reacts"].get(sk(tid), {})
         say_long(tid, "😀 Auto-reactions in this GC:\n" + "\n".join(
             f"@{r['name']} → {' '.join(r['emojis'])}" for r in rules.values())
             if rules else "No auto-reactions set in this GC.")
@@ -2184,7 +2550,7 @@ def handle_command(thread, text: str, is_owner: bool = True) -> None:
 
     elif cmd == "welcome":
         if arg.lower() in ("on", "off"):
-            state["welcome_enabled"][tid] = arg.lower() == "on"
+            state["welcome_enabled"][sk(tid)] = arg.lower() == "on"
             save_state()
             say(tid, f"Welcome messages {'enabled ✅' if arg.lower() == 'on' else 'disabled ❌'}")
         else:
@@ -2734,7 +3100,7 @@ def process_thread(thread, first_run: bool, owner_pk: str, my_pk: str) -> int:
         for pk in gone:
             log.info("👋 member pk=%s left '%s'", pk, gname)
 
-        if newcomers and state["welcome_enabled"].get(tid, True):
+        if newcomers and state["welcome_enabled"].get(sk(tid), True):
             mentions = ", ".join(f"@{u.username}" for u in newcomers)
             try:
                 msg = state["welcome_text"].format(mentions=mentions, group=gname)
@@ -2770,7 +3136,10 @@ def process_thread(thread, first_run: bool, owner_pk: str, my_pk: str) -> int:
             if text.startswith(PREFIX) and (sender == owner_pk or is_sudo(sender)):
                 who = "owner" if sender == owner_pk else f"sudo @{sname}"
                 log.info("⚡ %s command: %s", who, mask_secret(text)[:80])
+                CURRENT_SENDER["pk"] = sender
                 handle_command(thread, text, is_owner=(sender == owner_pk))
+                continue
+            if (sender == owner_pk or is_sudo(sender)) and sticker_capture(thread, m, sender):
                 continue
             maybe_user_react(thread, m, sender, sname)      # best-effort, never consumes the message
             if maybe_user_reply(thread, m, sender, sname):
@@ -3032,6 +3401,7 @@ def main() -> None:
             groups = index_group_chats(threads)
             new_msgs = 0
             dm_new = 0
+            sync_shared()
             for t in groups:
                 tid = str(t.id)
                 if tid in state["ignored"]:
@@ -3211,12 +3581,13 @@ def start_bot(acc: dict, color: int, width: int, hub_dir=None, on_exit=None):
     acc["profile"].mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     for k in ("IG_SESSIONID", "WELCOME_TEXT", "BOT_HUB", "IG_USERNAME", "IG_PASSWORD", "IG_TOTP_SEED", "IG_2FA_CODE",
-              "OWNER_PK"):
+              "OWNER_PK", "BOT_SHARED"):
         env.pop(k, None)             # never hand one bot another bot's login details
     env.update(BOT_CHILD="1", HEADLESS="1", BOT_TAG=acc["name"], OWNER_USERNAME=acc["owner"],
                PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
     if hub_dir:
         env["BOT_HUB"] = str(hub_dir)       # lets the bot ask for more bots (!addbot)
+    env["BOT_SHARED"] = str(Path(acc["profile"]).parent / "shared_settings.json")
     if str(acc.get("owner_pk") or "").isdigit():
         env["OWNER_PK"] = str(acc["owner_pk"])  # the child needs no owner lookup request
     if acc["sid"]:
